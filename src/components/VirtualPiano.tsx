@@ -1,11 +1,12 @@
 import { Piano, Volume2, VolumeX } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   analyzeChordFromFrequencyEvidence,
   midiToFrequency,
   midiToNote,
   type PitchClass,
 } from '../lib/music'
+import { pianoKeys, shortcutMidi } from '../lib/piano'
 
 type VirtualPianoProps = {
   a4: number
@@ -19,10 +20,8 @@ type BrowserWindow = Window &
 type Voice = {
   gain: GainNode
   oscillators: OscillatorNode[]
-  stopTimer?: number
 }
 
-const RANGE_SIZE = 24
 const OCTAVE_RANGES = [
   { label: 'Grave', startMidi: 36 },
   { label: 'Medio', startMidi: 48 },
@@ -41,15 +40,16 @@ export function VirtualPiano({ a4 }: VirtualPianoProps) {
   const [rangeStart, setRangeStart] = useState(48)
   const [activeMidis, setActiveMidis] = useState<number[]>([])
   const [holdNotes, setHoldNotes] = useState(false)
+  const [audioError, setAudioError] = useState(false)
   const [volume, setVolume] = useState(0.42)
   const audioContextRef = useRef<AudioContext | null>(null)
   const masterGainRef = useRef<GainNode | null>(null)
   const voicesRef = useRef<Map<number, Voice>>(new Map())
 
-  const keys = useMemo(
-    () => Array.from({ length: RANGE_SIZE }, (_, index) => rangeStart + index),
-    [rangeStart],
-  )
+  // A release can precede AudioContext.resume(), including during a rapid re-press.
+  const requests = useRef(new Map<number, symbol>())
+  const heldKeys = useRef(new Map<string, number>())
+  const keys = useMemo(() => pianoKeys(rangeStart), [rangeStart])
 
   const activeNotes = useMemo(
     () => activeMidis.map((midi) => midiToNote(midi, a4)),
@@ -79,26 +79,36 @@ export function VirtualPiano({ a4 }: VirtualPianoProps) {
 
       const audioContext = new AudioContextClass()
       const masterGain = audioContext.createGain()
-      masterGain.gain.value = 0.9
+      masterGain.gain.value = Math.min(1, volume * 1.4)
       masterGain.connect(audioContext.destination)
       audioContextRef.current = audioContext
       masterGainRef.current = masterGain
     }
 
-    if (audioContextRef.current.state === 'suspended') {
-      await audioContextRef.current.resume()
-    }
-
-    return audioContextRef.current
+    const context = audioContextRef.current
+    if (context.state === 'suspended') await context.resume()
+    return context
   }
 
-  async function startNote(midi: number) {
-    if (voicesRef.current.has(midi)) {
+  async function startNote(midi: number, tap = false) {
+    if (requests.current.has(midi)) {
       if (holdNotes) stopNote(midi)
       return
     }
 
-    const audioContext = await getAudioContext()
+    const token = Symbol()
+    requests.current.set(midi, token)
+    let audioContext: AudioContext
+    try {
+      audioContext = await getAudioContext()
+    } catch {
+      if (requests.current.get(midi) !== token) return
+      requests.current.delete(midi)
+      setAudioError(true)
+      return
+    }
+    if (requests.current.get(midi) !== token) return
+    setAudioError(false)
     const now = audioContext.currentTime
     const frequency = midiToFrequency(midi, a4)
     const noteGain = audioContext.createGain()
@@ -122,9 +132,15 @@ export function VirtualPiano({ a4 }: VirtualPianoProps) {
     color.start(now)
     voicesRef.current.set(midi, { gain: noteGain, oscillators: [body, color] })
     setActiveMidis((current) => sortedUnique([...current, midi]))
+    if (tap && !holdNotes) {
+      window.setTimeout(() => {
+        if (requests.current.get(midi) === token) stopNote(midi)
+      }, 350)
+    }
   }
 
-  function stopNote(midi: number) {
+  const stopNote = useCallback((midi: number) => {
+    requests.current.delete(midi)
     const voice = voicesRef.current.get(midi)
     const audioContext = audioContextRef.current
     if (!voice || !audioContext) return
@@ -132,24 +148,40 @@ export function VirtualPiano({ a4 }: VirtualPianoProps) {
     const now = audioContext.currentTime
     voice.gain.gain.cancelScheduledValues(now)
     voice.gain.gain.setTargetAtTime(0.0001, now, 0.055)
-    voice.stopTimer = window.setTimeout(() => {
-      voice.oscillators.forEach((oscillator) => oscillator.stop())
-      voice.oscillators.forEach((oscillator) => oscillator.disconnect())
-      voice.gain.disconnect()
-    }, 260)
+    voice.oscillators.forEach((oscillator) => {
+      oscillator.onended = () => {
+        oscillator.disconnect()
+        voice.gain.disconnect()
+      }
+      oscillator.stop(now + 0.26)
+    })
 
     voicesRef.current.delete(midi)
     setActiveMidis((current) => current.filter((activeMidi) => activeMidi !== midi))
-  }
+  }, [])
 
-  function stopAll() {
+  const stopAll = useCallback(() => {
+    heldKeys.current.clear()
+    requests.current.clear()
     Array.from(voicesRef.current.keys()).forEach(stopNote)
-  }
+  }, [stopNote])
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.hidden) stopAll()
+    }
+    window.addEventListener('blur', stopAll)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.removeEventListener('blur', stopAll)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [stopAll])
 
   useEffect(
     () => () => {
+      requests.current.clear()
       voicesRef.current.forEach((voice) => {
-        if (voice.stopTimer) window.clearTimeout(voice.stopTimer)
         voice.oscillators.forEach((oscillator) => {
           try {
             oscillator.stop()
@@ -190,7 +222,11 @@ export function VirtualPiano({ a4 }: VirtualPianoProps) {
           <div className="virtual-controls">
             <button
               className={holdNotes ? 'ghost-action active' : 'ghost-action'}
-              onClick={() => setHoldNotes((value) => !value)}
+              aria-pressed={holdNotes}
+              onClick={() => {
+                if (holdNotes) stopAll()
+                setHoldNotes(!holdNotes)
+              }}
               type="button"
             >
               Sostener
@@ -206,6 +242,7 @@ export function VirtualPiano({ a4 }: VirtualPianoProps) {
           {OCTAVE_RANGES.map((range) => (
             <button
               className={rangeStart === range.startMidi ? 'active' : ''}
+              aria-pressed={rangeStart === range.startMidi}
               key={range.startMidi}
               onClick={() => {
                 stopAll()
@@ -218,49 +255,89 @@ export function VirtualPiano({ a4 }: VirtualPianoProps) {
           ))}
         </div>
 
-        <div className="virtual-keyboard" aria-label="Teclado sonoro">
-          {keys.map((midi) => {
-            const note = midiToNote(midi, a4)
-            const isActive = activeMidis.includes(midi)
-            const chordActive = activePitchClasses.has(note.noteName)
+        <div
+          className="virtual-keyboard"
+          role="group"
+          aria-label="Teclado sonoro"
+          aria-describedby="keyboard-hint"
+          onKeyDown={(event) => {
+            if (event.ctrlKey || event.metaKey || event.altKey || event.nativeEvent.isComposing) return
+            if (event.key === 'Escape') stopAll()
+          }}
+          onKeyUp={(event) => {
+            const midi = heldKeys.current.get(event.code)
+            if (midi === undefined) return
+            event.preventDefault()
+            heldKeys.current.delete(event.code)
+            if (!holdNotes) stopNote(midi)
+          }}
+          onBlur={(event) => {
+            if (event.currentTarget.contains(event.relatedTarget)) return
+            if (!holdNotes) heldKeys.current.forEach(stopNote)
+            heldKeys.current.clear()
+          }}
+        >
+          {[0, 1].map((octave) => (
+            <div className="virtual-octave" key={octave}>
+              {keys.filter((key) => key.octave === octave).map(({ midi, column, shortcut }) => {
+                const note = midiToNote(midi, a4)
+                const label = note.spanishName + note.octave
+                const isActive = activeMidis.includes(midi)
+                const chordActive = activePitchClasses.has(note.noteName)
 
-            return (
-              <button
-                aria-label={note.spanishName + note.octave}
-                aria-pressed={isActive}
-                className={[
-                  'virtual-key',
-                  isBlackKey(note.noteName) ? 'black' : 'white',
-                  isActive ? 'active' : '',
-                  chordActive ? 'chord-active' : '',
-                ]
-                  .filter(Boolean)
-                  .join(' ')}
-                key={midi}
-                onContextMenu={(event) => event.preventDefault()}
-                onPointerCancel={() => {
-                  if (!holdNotes) stopNote(midi)
-                }}
-                onPointerDown={(event) => {
-                  event.preventDefault()
-                  event.currentTarget.setPointerCapture(event.pointerId)
-                  void startNote(midi)
-                }}
-                onPointerLeave={() => {
-                  if (!holdNotes) stopNote(midi)
-                }}
-                onPointerUp={() => {
-                  if (!holdNotes) stopNote(midi)
-                }}
-                title={note.spanishName + note.octave}
-                type="button"
-              >
-                <span>{note.spanishName}</span>
-                <small>{note.octave}</small>
-              </button>
-            )
-          })}
+                return (
+                  <button
+                    aria-label={label}
+                    aria-keyshortcuts={shortcut}
+                    aria-pressed={isActive}
+                    className={[
+                      'virtual-key',
+                      isBlackKey(note.noteName) ? 'black' : 'white',
+                      isActive ? 'active' : '',
+                      chordActive ? 'chord-active' : '',
+                    ].filter(Boolean).join(' ')}
+                    style={{ gridColumn: column + ' / span 2' }}
+                    key={midi}
+                    onKeyDown={(event) => {
+                      if (event.ctrlKey || event.metaKey || event.altKey || event.nativeEvent.isComposing) return
+                      const target = shortcutMidi(event.key, rangeStart, midi)
+                      if (target === null) return
+                      event.preventDefault()
+                      if (event.repeat || heldKeys.current.has(event.code)) return
+                      heldKeys.current.set(event.code, target)
+                      void startNote(target)
+                    }}
+                    onClick={(event) => {
+                      // Assistive technology may activate a button without a key or pointer event.
+                      if (event.detail === 0) void startNote(midi, true)
+                    }}
+                    onContextMenu={(event) => event.preventDefault()}
+                    onPointerDown={(event) => {
+                      if (event.button !== 0) return
+                      event.preventDefault()
+                      event.currentTarget.focus({ preventScroll: true })
+                      event.currentTarget.setPointerCapture(event.pointerId)
+                      void startNote(midi)
+                    }}
+                    onLostPointerCapture={() => {
+                      if (!holdNotes) stopNote(midi)
+                    }}
+                    title={label + ' · ' + shortcut}
+                    type="button"
+                  >
+                    <span>{label}</span>
+                    <kbd aria-hidden="true">{shortcut}</kbd>
+                  </button>
+                )
+              })}
+            </div>
+          ))}
         </div>
+        <p id="keyboard-hint" className="keyboard-hint">
+          Selecciona una tecla y usa las letras o números del piano. Espacio toca la nota
+          seleccionada y Esc silencia el acorde.
+        </p>
+        {audioError && <p className="error-line" role="alert">No se pudo iniciar el audio. Comprueba los permisos del navegador.</p>}
 
         <label className="volume-control">
           <Volume2 size={17} />
@@ -279,9 +356,9 @@ export function VirtualPiano({ a4 }: VirtualPianoProps) {
       <section className="panel virtual-summary-panel">
         <div className="panel-title">
           <Piano size={18} />
-          <h2>Lo que estas tocando</h2>
+          <h2>Lo que estás tocando</h2>
         </div>
-        <div className="virtual-chord-name">{chordLabel}</div>
+        <div className="virtual-chord-name" role="status">{chordLabel}</div>
         <p className="confidence-line">
           {chordAnalysis.best
             ? 'Acorde claro'
